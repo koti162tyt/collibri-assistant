@@ -38,7 +38,7 @@ DEFAULT_SETTINGS = {
     },
     "allow_anonymous": False,
 }
-MAX_TEXT = 4000
+MAX_TEXT = 20000
 HISTORY_LIMIT = 200
 
 
@@ -66,6 +66,38 @@ def split_command(text: str) -> tuple[str | None, str]:
     return name or "help", rest.strip()
 
 
+# Ограничения транспортов: Telegram режет на 4096, Discord — на 2000.
+# Режет потребитель (этот модуль), а не транспорт.
+TG_LIMIT = 4096
+DS_LIMIT = 2000
+SEEN_MAX = 500
+
+
+def split_text(text: str, limit: int) -> list[str]:
+    """Режет текст на куски не длиннее limit по границе абзаца/строки/пробела."""
+    text = str(text or "")
+    if not text:
+        return []
+    if limit <= 0:
+        return [text]
+    chunks: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = window.rfind("\n")
+        if cut <= 0:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+        chunk = rest[:cut].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        rest = rest[cut:].lstrip("\n ")
+    if rest.strip():
+        chunks.append(rest.strip())
+    return chunks
+
+
 class Assistant:
     """Роутер сообщений: команды, LLM с инструментами, ответ в чат."""
 
@@ -79,8 +111,9 @@ class Assistant:
         self._settings = json.loads(json.dumps(DEFAULT_SETTINGS))
         self._history: list[dict] = []
         self._allowed_users: set[str] = set()
+        self._seen: list[str] = []
         self._stats = {"messages": 0, "replies": 0, "commands": 0, "llm_calls": 0,
-                       "errors": 0, "ignored": 0, "last_error": None}
+                       "errors": 0, "ignored": 0, "duplicates": 0, "last_error": None}
         self._state = state  # объект с get()/set() для курсора шины
         self._load()
 
@@ -101,6 +134,8 @@ class Assistant:
             self._history = history[-HISTORY_LIMIT:]
         if isinstance(raw.get("allowed_users"), list):
             self._allowed_users = {str(item) for item in raw["allowed_users"]}
+        if isinstance(raw.get("seen"), list):
+            self._seen = [str(item) for item in raw["seen"]][-SEEN_MAX:]
         if isinstance(raw.get("stats"), dict):
             self._stats.update({k: v for k, v in raw["stats"].items() if k in self._stats})
 
@@ -117,6 +152,7 @@ class Assistant:
         payload = {
             "version": 1, "settings": self._settings, "history": self._history[-HISTORY_LIMIT:],
             "allowed_users": sorted(self._allowed_users), "stats": self._stats,
+            "seen": self._seen[-SEEN_MAX:],
         }
         tmp = self._path.with_name(self._path.name + ".tmp")
         try:
@@ -124,6 +160,40 @@ class Assistant:
             os.replace(tmp, self._path)
         except OSError as error:
             self._log(f"не удалось сохранить assistant.json: {error}")
+
+    # ---------- дедупликация входящих ----------
+
+    def _seen_key(self, message: dict) -> str | None:
+        """Ключ дедупликации: TG — update_id, DS — kind + message_id.
+
+        Транспорт после рестарта может прислать событие повторно; ключ
+        строится так, чтобы повтор узнавался, даже если курсор шины съехал.
+        """
+        source = message.get("source")
+        if source == "telegram":
+            update_id = message.get("update_id")
+            if update_id is None:
+                return None
+            return f"tg:{update_id}"
+        if source == "discord":
+            message_id = message.get("message_id")
+            if message_id is None:
+                return None
+            kind = message.get("kind") or "message"
+            return f"ds:{kind}:{message_id}"
+        return None
+
+    def _is_duplicate(self, message: dict) -> bool:
+        key = self._seen_key(message)
+        if key is None:
+            return False
+        with self._lock:
+            if key in self._seen:
+                return True
+            self._seen.append(key)
+            if len(self._seen) > SEEN_MAX:
+                self._seen = self._seen[-SEEN_MAX:]
+            return False
 
     # ---------- настройки ----------
 
@@ -180,6 +250,8 @@ class Assistant:
                 "user_id": str(sender.get("id") or ""),
                 "user": str(sender.get("username") or sender.get("first_name") or ""),
                 "message_id": payload.get("message_id"),
+                "update_id": payload.get("update_id"),
+                "kind": payload.get("kind") or "message",
             }
         author = payload.get("author") or {}
         if author.get("bot") or payload.get("webhook_id"):
@@ -198,21 +270,29 @@ class Assistant:
             "user_id": str(author.get("id") or ""),
             "user": str(author.get("name") or author.get("display_name") or ""),
             "message_id": payload.get("message_id"),
+            "kind": payload.get("kind") or "message",
         }
 
     # ---------- отправка ответа ----------
 
     def _send_reply(self, message: dict, text: str) -> None:
         keys = self._settings["module_keys"]
-        text = text[:MAX_TEXT] if text else "(пустой ответ)"
+        text = (text or "(пустой ответ)")[:MAX_TEXT]
         if message["source"] == "telegram":
-            module, body = keys["tg"], {"chat_id": message["chat_id"], "text": text}
+            module, limit = keys["tg"], TG_LIMIT
+            key, field = "chat_id", "text"
         else:
-            module, body = keys["ds"], {"channel_id": message["chat_id"], "content": text}
+            module, limit = keys["ds"], DS_LIMIT
+            key, field = "channel_id", "content"
+        chunks = split_text(text, limit) or ["(пустой ответ)"]
         try:
-            response = self._api.call(module, "/send", "POST", body, 15.0)
-            if hasattr(response, "ok") and not response.ok():
-                raise RuntimeError(f"код {response.status}: {response.text()[:120]}")
+            for index, chunk in enumerate(chunks):
+                body = {key: message["chat_id"], field: chunk}
+                if message["source"] == "telegram" and index == 0 and message.get("message_id") is not None:
+                    body["reply_to"] = message["message_id"]
+                response = self._api.call(module, "/send", "POST", body, 15.0)
+                if hasattr(response, "ok") and not response.ok():
+                    raise RuntimeError(f"код {response.status}: {response.text()[:120]}")
             with self._lock:
                 self._stats["replies"] += 1
         except Exception as error:  # noqa: BLE001 — ответ не должен ронять ассистента
@@ -450,6 +530,11 @@ class Assistant:
             with self._lock:
                 self._stats["ignored"] += 1
             return None
+        if self._is_duplicate(message):
+            with self._lock:
+                self._stats["duplicates"] += 1
+            self._log(f"повтор сообщения пропущен: {self._seen_key(message)}")
+            return {"ok": True, "handled": False, "reply": "дубликат"}
         return self.handle_message(message)
 
     def handle_message(self, message: dict) -> dict:

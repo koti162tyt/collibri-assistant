@@ -258,9 +258,62 @@ def unit_checks() -> None:
         api.responses["collibri-tg"] = FakeResponse(200, {"ok": True, "message_id": 5})
         api.calls.clear()
         bot.handle_payload("telegram", {**tg_payload, "text": "/status"})
-        check("reply в telegram: collibri-tg /send с chat_id и text",
+        check("ответ в telegram: collibri-tg /send с chat_id и text",
               api.calls and api.calls[0]["key"] == "collibri-tg" and api.calls[0]["body"]["chat_id"] == -100123
               and "Модули" in api.calls[0]["body"]["text"], api.calls[0] if api.calls else None)
+
+        # дедупликация входящих: TG по update_id, DS по kind+message_id
+        api.calls.clear()
+        dup_payload = {**tg_payload, "update_id": 9001, "text": "/status"}
+        first = bot.handle_payload("telegram", dup_payload)
+        second = bot.handle_payload("telegram", dup_payload)
+        check("дедуп TG: повтор с тем же update_id — пропущен",
+              first and first.get("handled") and second and not second.get("handled")
+              and second.get("reply") == "дубликат", second)
+        check("дедуп TG: ответ на повтор не отправлен", len(api.calls) == 1, len(api.calls))
+        api.calls.clear()
+        other = bot.handle_payload("telegram", {**dup_payload, "update_id": 9002})
+        check("дедуп TG: другой update_id — обрабатывается", other and other.get("handled")
+              and len(api.calls) == 1, other)
+        ds_dup = {"kind": "message", "channel_id": 555, "content": "/status",
+                  "author": {"id": 222, "name": "user", "bot": False}, "message_id": 777}
+        api.calls.clear()
+        d1 = bot.handle_payload("discord", ds_dup)
+        d2 = bot.handle_payload("discord", ds_dup)
+        check("дедуп DS: тот же message_id и kind — пропущен",
+              d1 and d1.get("handled") and d2 and d2.get("reply") == "дубликат", d2)
+        d3 = bot.handle_payload("discord", {**ds_dup, "message_id": 778})
+        check("дедуп DS: другой message_id — обрабатывается", d3 is not None and d3.get("handled"),
+              d3)
+        check("DS: правка сообщения (message_edit) не считается новым сообщением",
+              bot.handle_payload("discord", {**ds_dup, "kind": "message_edit"}) is None)
+
+        # лимиты транспортов: длинный ответ режется
+        long_reply = "слово " * 2000
+        api.llm_reply = {"content": long_reply}
+        bot.allow_user("111")
+        api.calls.clear()
+        bot.handle_message({"source": "telegram", "chat_id": -100123, "message_id": 5,
+                            "text": "/ask длинный ответ", "user_id": "111"})
+        tg_texts = [c["body"]["text"] for c in api.calls if c["key"] == "collibri-tg"]
+        check("длинный ответ TG: несколько /send, каждый ≤ 4096",
+              len(tg_texts) >= 2 and all(len(t) <= assistant.TG_LIMIT for t in tg_texts),
+              [len(t) for t in tg_texts])
+        tg_calls = [c for c in api.calls if c["key"] == "collibri-tg"]
+        check("первый кусок ответа — reply_to исходного сообщения",
+              tg_calls and tg_calls[0]["body"].get("reply_to") == 5,
+              tg_calls[0]["body"] if tg_calls else None)
+
+        api.calls.clear()
+        bot.handle_message({"source": "discord", "chat_id": 555, "message_id": 6,
+                            "text": "/ask длинный ответ", "user_id": "111"})
+        ds_texts = [c["body"]["content"] for c in api.calls if c["key"] == "collibri-ds"]
+        check("длинный ответ DS: кусков больше, чем у TG, каждый ≤ 2000",
+              len(ds_texts) > len(tg_texts) and all(len(t) <= assistant.DS_LIMIT for t in ds_texts),
+              [len(t) for t in ds_texts])
+        check("split_text assistant: слова не разорваны",
+              all(not c.startswith(" ") and not c.endswith(" ")
+                  for c in assistant.split_text(long_reply, assistant.TG_LIMIT)))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
