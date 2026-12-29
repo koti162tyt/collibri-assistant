@@ -1,0 +1,34 @@
+name: "Assistant"
+description: "Ассистент-оркестратор: принимает сообщения из chat через telegram/discord.update, разбирает команды, вызывает соседей и отвечает в тот же чат."
+entry: app.py
+web: true
+web_path: assistant
+recommends: [collibri-tg, collibri-ds, collibri-notify, collibri-scheduler]
+
+env:
+  AI_API_KEY:
+    required: false
+    secret: true
+    value: "${AI_API_KEY}"
+    description: "ключ Token Harbor для вопросов к модели через retro-slave-module; пусто — LLM выключена, работают только команды"
+  AI_MODEL:
+    default: ""
+    description: "модель для LLM-запросов; пусто — модель по умолчанию ретранслятора"
+  AI_RETRO_MODULE:
+    default: "retro-slave-module"
+    description: "ключ модуля-ретранслятора в панели"
+  ASSISTANT_POLL:
+    default: "1"
+    description: "период опроса шины telegram.update/discord.update, секунды (0.2–60)"
+  ASSISTANT_DATA_DIR:
+    default: ""
+    description: "каталог для assistant.json и state.json; пусто — data/ внутри модуля"
+  ASSISTANT_WEB_PORT:
+    default: "8097"
+    description: "локальный порт автономного запуска (без PANEL_MODULE_PORT)"
+
+checks:
+  - name: compile
+    run: python -m py_compile app.py assistant.py web.py ci_check.py link.py fake_panel.py
+  - name: offline
+    run: python ci_check.py
