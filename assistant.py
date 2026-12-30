@@ -37,6 +37,10 @@ DEFAULT_SETTINGS = {
         ),
     },
     "allow_anonymous": False,
+    # Имя Telegram-бота этого модуля: пусто — принимаем сообщения от любых
+    # ботов и отвечаем через main. Если задано — чужие боты игнорируются,
+    # а ответ уходит с sender=<имя>.
+    "tg_bot": "",
 }
 MAX_TEXT = 20000
 HISTORY_LIMIT = 200
@@ -146,6 +150,8 @@ class Assistant:
                 merged.setdefault(key, {}).update(value)
             elif key == "allow_anonymous":
                 merged[key] = bool(value)
+            elif key == "tg_bot":
+                merged["tg_bot"] = str(value or "").strip()
         self._settings = merged
 
     def _save_locked(self) -> None:
@@ -252,6 +258,7 @@ class Assistant:
                 "message_id": payload.get("message_id"),
                 "update_id": payload.get("update_id"),
                 "kind": payload.get("kind") or "message",
+                "bot": str(payload.get("bot") or ""),
             }
         author = payload.get("author") or {}
         if author.get("bot") or payload.get("webhook_id"):
@@ -285,9 +292,14 @@ class Assistant:
             module, limit = keys["ds"], DS_LIMIT
             key, field = "channel_id", "content"
         chunks = split_text(text, limit) or ["(пустой ответ)"]
+        sender = ""
+        if message["source"] == "telegram":
+            sender = str(self._settings.get("tg_bot") or message.get("bot") or "main").strip() or "main"
         try:
             for index, chunk in enumerate(chunks):
                 body = {key: message["chat_id"], field: chunk}
+                if sender:
+                    body["sender"] = sender
                 if message["source"] == "telegram" and index == 0 and message.get("message_id") is not None:
                     body["reply_to"] = message["message_id"]
                 response = self._api.call(module, "/send", "POST", body, 15.0)
@@ -530,6 +542,12 @@ class Assistant:
             with self._lock:
                 self._stats["ignored"] += 1
             return None
+        own_bot = str(self._settings.get("tg_bot") or "").strip()
+        if own_bot and message.get("source") == "telegram" and \
+                str(message.get("bot") or "main") != own_bot:
+            with self._lock:
+                self._stats["ignored"] += 1
+            return {"ok": True, "handled": False, "reply": "чужой бот"}
         if self._is_duplicate(message):
             with self._lock:
                 self._stats["duplicates"] += 1
